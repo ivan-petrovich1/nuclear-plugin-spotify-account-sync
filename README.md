@@ -4,8 +4,9 @@ Sync public Spotify profile playlists (and individual public Spotify playlist UR
 
 ## Features
 
-- **Profile Sync:** Paste any public Spotify profile URL (`https://open.spotify.com/user/...`), `spotify:user:...` URI, or username to discover and sync up to 25 public playlists.
+- **Profile Sync:** Paste any public Spotify profile URL (`https://open.spotify.com/user/...`), `spotify:user:...` URI, or username to discover and sync up to 50 public playlists.
 - **Single Playlist Sync:** Paste a direct Spotify playlist URL (`https://open.spotify.com/playlist/...`) or URI (`spotify:playlist:...`) to import and keep that playlist synced.
+- **Full Playlist Pagination:** Syncs playlists with more than 100 tracks (up to 5,000 tracks per playlist) with album metadata and artwork, falling back gracefully to embed data if needed.
 - **In-Place Updates:** Re-syncing updates existing synced Nuclear playlists in place so your folder placement and playlist IDs stay intact.
 - **Auto-Sync on Launch:** Optionally refreshes synced playlists automatically when Nuclear starts.
 - **Dedicated Sidebar View & Settings Widget:** Manage your target profile/playlist, view live progress, and jump straight to synced playlists.
@@ -18,4 +19,4 @@ Sync public Spotify profile playlists (and individual public Spotify playlist UR
 
 ## Permissions & Privacy
 
-- `network`: Uses Nuclear's `api.Http.fetch` exclusively to read public pages on `https://open.spotify.com`. No credentials or third-party trackers are used.
+- `network`: Uses Nuclear's `api.Http.fetch` exclusively to read public pages on `https://open.spotify.com` and Spotify's public anonymous playlist pagination endpoint (`https://api-partner.spotify.com`). No login, OAuth, API keys, or third-party trackers are used.

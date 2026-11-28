@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
+  CustomWidgetComponent,
+  CustomWidgetProps,
   NuclearPlugin,
   NuclearPluginAPI,
   Playlist,
@@ -37,6 +39,52 @@ type SpotifyEmbedEntity = {
     sources?: Array<{ url?: string; width?: number; height?: number }>;
   };
 };
+
+type PathfinderTrackItem = {
+  itemV2?: {
+    data?: {
+      __typename?: string;
+      uri?: string;
+      name?: string;
+      trackDuration?: { totalMilliseconds?: number };
+      artists?: {
+        items?: Array<{
+          uri?: string;
+          profile?: { name?: string };
+        }>;
+      };
+      albumOfTrack?: {
+        uri?: string;
+        name?: string;
+        coverArt?: {
+          sources?: Array<{ url?: string; width?: number; height?: number }>;
+        };
+      };
+    };
+  };
+};
+
+type PathfinderPlaylistResponse = {
+  data?: {
+    playlistV2?: {
+      content?: {
+        totalCount?: number;
+        items?: PathfinderTrackItem[];
+      };
+    };
+  };
+};
+
+const PATHFINDER_V2_URL = 'https://api-partner.spotify.com/pathfinder/v2/query';
+const FETCH_PLAYLIST_CONTENTS_HASHES = [
+  'c56c706a062f82052d87fdaeeb300a258d2d54153222ef360682a0ee625284d9',
+  '9c53fb83f35c6a177be88bf1b67cb080b853e86b576ed174216faa8f9164fc8f',
+];
+const PAGE_LIMIT = 100;
+const MAX_PLAYLIST_TRACKS = 5000;
+const MAX_PROFILE_PLAYLISTS = 50;
+const MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
 
 type SyncProgressListener = (state: {
   syncing: boolean;
@@ -106,8 +154,7 @@ const fetchText = async (
 ): Promise<string> => {
   const res = await api.Http.fetch(url, {
     headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+      'User-Agent': MOBILE_UA,
       'Accept-Language': 'en-US,en;q=0.9',
     },
   });
@@ -117,10 +164,240 @@ const fetchText = async (
   return await res.text();
 };
 
+const queryPathfinderPlaylistPage = async (
+  api: NuclearPluginAPI,
+  spotifyPlaylistId: string,
+  accessToken: string,
+  sha256Hash: string,
+  offset: number,
+  limit: number,
+): Promise<{ totalCount: number; items: PathfinderTrackItem[] }> => {
+  const res = await api.Http.fetch(PATHFINDER_V2_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': MOBILE_UA,
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+    body: JSON.stringify({
+      operationName: 'fetchPlaylistContents',
+      variables: {
+        uri: `spotify:playlist:${spotifyPlaylistId}`,
+        offset,
+        limit,
+      },
+      extensions: {
+        persistedQuery: {
+          version: 1,
+          sha256Hash,
+        },
+      },
+    }),
+  });
+
+  if (!res.ok || res.status < 200 || res.status >= 300) {
+    throw new Error(`Pathfinder HTTP ${res.status}`);
+  }
+
+  const parsed = JSON.parse(await res.text()) as PathfinderPlaylistResponse;
+  const content = parsed.data?.playlistV2?.content;
+  if (!content || !Array.isArray(content.items)) {
+    throw new Error('Malformed Pathfinder playlist content response');
+  }
+
+  return {
+    totalCount:
+      typeof content.totalCount === 'number'
+        ? content.totalCount
+        : content.items.length,
+    items: content.items,
+  };
+};
+
+const mapPathfinderItemToTrack = (
+  spotifyPlaylistId: string,
+  item: PathfinderTrackItem,
+  globalIdx: number,
+  fallbackCoverUrl?: string,
+): Track | null => {
+  const data = item.itemV2?.data;
+  if (!data?.name) {
+    return null;
+  }
+
+  const rawArtists = (data.artists?.items ?? [])
+    .map((artist, aIdx) => ({
+      name: artist.profile?.name?.trim() || '',
+      roles: [] as string[],
+      source: {
+        provider: 'spotify-sync',
+        id: artist.uri || `${spotifyPlaylistId}:artist:${globalIdx}:${aIdx}`,
+      },
+    }))
+    .filter((artist) => artist.name.length > 0);
+
+  const artists =
+    rawArtists.length > 0
+      ? rawArtists
+      : [
+          {
+            name: 'Unknown Artist',
+            roles: [],
+            source: {
+              provider: 'spotify-sync',
+              id: `${spotifyPlaylistId}:artist:${globalIdx}:0`,
+            },
+          },
+        ];
+
+  const coverSources = (data.albumOfTrack?.coverArt?.sources ?? []).filter(
+    (source): source is { url: string; width?: number; height?: number } =>
+      Boolean(source.url),
+  );
+
+  const artworkItems =
+    coverSources.length > 0
+      ? coverSources.map((source) => ({
+          url: source.url,
+          width: source.width,
+          height: source.height,
+          purpose: 'thumbnail' as const,
+        }))
+      : fallbackCoverUrl
+        ? [{ url: fallbackCoverUrl, purpose: 'thumbnail' as const }]
+        : undefined;
+
+  return {
+    title: data.name,
+    artists,
+    album: data.albumOfTrack?.name
+      ? {
+          title: data.albumOfTrack.name,
+          source: {
+            provider: 'spotify-sync',
+            id:
+              data.albumOfTrack.uri ||
+              `${spotifyPlaylistId}:album:${globalIdx}`,
+          },
+        }
+      : undefined,
+    durationMs:
+      typeof data.trackDuration?.totalMilliseconds === 'number'
+        ? data.trackDuration.totalMilliseconds
+        : undefined,
+    artwork: artworkItems ? { items: artworkItems } : undefined,
+    source: {
+      provider: 'spotify-sync',
+      id:
+        data.uri || `spotify:playlist:${spotifyPlaylistId}:track:${globalIdx}`,
+    },
+  };
+};
+
+const fetchPathfinderPlaylistTracks = async (
+  api: NuclearPluginAPI,
+  spotifyPlaylistId: string,
+  accessToken: string,
+  fallbackCoverUrl?: string,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<{ tracks: Track[]; complete: boolean } | null> => {
+  let workingHash: string | null = null;
+  let totalCount = 0;
+  let offset = 0;
+  const collected: Track[] = [];
+
+  for (const candidateHash of FETCH_PLAYLIST_CONTENTS_HASHES) {
+    try {
+      const firstPage = await queryPathfinderPlaylistPage(
+        api,
+        spotifyPlaylistId,
+        accessToken,
+        candidateHash,
+        0,
+        PAGE_LIMIT,
+      );
+      workingHash = candidateHash;
+      totalCount = firstPage.totalCount;
+      for (const item of firstPage.items) {
+        const track = mapPathfinderItemToTrack(
+          spotifyPlaylistId,
+          item,
+          offset,
+          fallbackCoverUrl,
+        );
+        if (track) {
+          collected.push(track);
+        }
+        offset += 1;
+      }
+      if (firstPage.items.length === 0) {
+        return { tracks: collected, complete: true };
+      }
+      if (totalCount > PAGE_LIMIT) {
+        onProgress?.(
+          collected.length,
+          Math.min(totalCount, MAX_PLAYLIST_TRACKS),
+        );
+      }
+      break;
+    } catch {
+      // Try next persisted query hash
+    }
+  }
+
+  if (!workingHash) {
+    return null;
+  }
+
+  while (offset < totalCount && offset < MAX_PLAYLIST_TRACKS) {
+    try {
+      const page = await queryPathfinderPlaylistPage(
+        api,
+        spotifyPlaylistId,
+        accessToken,
+        workingHash,
+        offset,
+        PAGE_LIMIT,
+      );
+      if (page.items.length === 0) {
+        break;
+      }
+      for (const item of page.items) {
+        const track = mapPathfinderItemToTrack(
+          spotifyPlaylistId,
+          item,
+          offset,
+          fallbackCoverUrl,
+        );
+        if (track) {
+          collected.push(track);
+        }
+        offset += 1;
+      }
+      onProgress?.(
+        collected.length,
+        Math.min(totalCount, MAX_PLAYLIST_TRACKS),
+      );
+    } catch {
+      return collected.length > 0
+        ? { tracks: collected, complete: false }
+        : null;
+    }
+  }
+
+  return { tracks: collected, complete: true };
+};
+
 const parseEmbedPlaylist = (
   spotifyPlaylistId: string,
   html: string,
-): { name: string; coverUrl?: string; tracks: Track[] } | null => {
+): {
+  name: string;
+  coverUrl?: string;
+  accessToken?: string;
+  tracks: Track[];
+} | null => {
   const match = html.match(
     /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/,
   );
@@ -132,6 +409,11 @@ const parseEmbedPlaylist = (
     props?: {
       pageProps?: {
         state?: {
+          settings?: {
+            session?: {
+              accessToken?: string;
+            };
+          };
           data?: {
             entity?: SpotifyEmbedEntity;
           };
@@ -145,10 +427,12 @@ const parseEmbedPlaylist = (
     return null;
   }
 
-  const entity = json.props?.pageProps?.state?.data?.entity;
+  const state = json.props?.pageProps?.state;
+  const entity = state?.data?.entity;
   if (!entity || !entity.name) {
     return null;
   }
+  const accessToken = state?.settings?.session?.accessToken;
 
   const coverUrl =
     entity.visualIdentity?.image?.[0]?.url ??
@@ -184,7 +468,7 @@ const parseEmbedPlaylist = (
       };
     });
 
-  return { name: entity.name, coverUrl, tracks };
+  return { name: entity.name, coverUrl, accessToken, tracks };
 };
 
 const readSyncedMap = async (
@@ -262,11 +546,11 @@ const runSync = async (
       const idMatches = profileHtml.matchAll(/\/playlist\/([a-zA-Z0-9]{22})/g);
       playlistIds = Array.from(
         new Set(Array.from(idMatches, (m) => m[1])),
-      ).slice(0, 25);
+      ).slice(0, MAX_PROFILE_PLAYLISTS);
     }
 
     if (playlistIds.length === 0) {
-      const summary = `No public playlists found for "${label}"`;
+      const summary = `No public playlists found for "${label}" — make sure playlists are public on your profile, or paste a direct playlist URL.`;
       await api.Settings.set(SETTING_IDS.LAST_SUMMARY, summary);
       emitProgress(false, null);
       return;
@@ -290,15 +574,55 @@ const runSync = async (
           `https://open.spotify.com/embed/playlist/${spId}`,
         );
         const parsed = parseEmbedPlaylist(spId, embedHtml);
-        if (!parsed || parsed.tracks.length === 0) {
+        if (!parsed) {
           continue;
         }
-        totalTracks += parsed.tracks.length;
+
+        const paginated = parsed.accessToken
+          ? await fetchPathfinderPlaylistTracks(
+              api,
+              spId,
+              parsed.accessToken,
+              parsed.coverUrl,
+              (loaded, total) =>
+                emitProgress(
+                  true,
+                  `Syncing playlist ${i + 1} of ${playlistIds.length} (${loaded}/${total} tracks)...`,
+                ),
+            )
+          : null;
+
+        const resolvedTracks =
+          paginated && paginated.tracks.length > 0
+            ? paginated.tracks
+            : parsed.tracks;
+        const isCompleteTrackList =
+          paginated && paginated.tracks.length > 0
+            ? paginated.complete
+            : parsed.tracks.length < PAGE_LIMIT;
+
+        if (resolvedTracks.length === 0) {
+          continue;
+        }
 
         const existingNuclearId = nextMap[spId];
         const existingPlaylist = existingNuclearId
           ? await api.Playlists.getPlaylist(existingNuclearId).catch(() => null)
           : null;
+
+        if (
+          existingPlaylist &&
+          !isCompleteTrackList &&
+          existingPlaylist.items.length > resolvedTracks.length
+        ) {
+          api.Logger.warn(
+            `Skipped truncating Spotify playlist ${spId} (${parsed.name}): fetched ${resolvedTracks.length} tracks without complete pagination vs ${existingPlaylist.items.length} existing`,
+          );
+          totalTracks += existingPlaylist.items.length;
+          continue;
+        }
+
+        totalTracks += resolvedTracks.length;
 
         if (existingPlaylist) {
           const trackSignature = (track: Track): string =>
@@ -306,7 +630,7 @@ const runSync = async (
           const existingSigs = existingPlaylist.items.map((item) =>
             trackSignature(item.track),
           );
-          const nextSigs = parsed.tracks.map(trackSignature);
+          const nextSigs = resolvedTracks.map(trackSignature);
           const changed =
             existingSigs.length !== nextSigs.length ||
             nextSigs.some((sig, idx) => sig !== existingSigs[idx]);
@@ -316,12 +640,12 @@ const runSync = async (
             if (oldItemIds.length > 0) {
               await api.Playlists.removeTracks(existingPlaylist.id, oldItemIds);
             }
-            await api.Playlists.addTracks(existingPlaylist.id, parsed.tracks);
+            await api.Playlists.addTracks(existingPlaylist.id, resolvedTracks);
             updatedCount++;
           }
         } else {
           const now = new Date().toISOString();
-          const items: PlaylistItem[] = parsed.tracks.map((track) => ({
+          const items: PlaylistItem[] = resolvedTracks.map((track) => ({
             id: generateId(),
             track,
             addedAtIso: now,
@@ -472,12 +796,16 @@ const useSyncState = (api: NuclearPluginAPI) => {
     };
   }, [api, loadSyncedPlaylists]);
 
-  const updateInput = useCallback(
-    async (value: string) => {
-      setAccountInputState(value);
-      await api.Settings.set(SETTING_IDS.ACCOUNT_INPUT, value);
+  const updateInput = useCallback((value: string) => {
+    setAccountInputState(value);
+  }, []);
+
+  const commitInput = useCallback(
+    async (value?: string) => {
+      const next = value !== undefined ? value : accountInput;
+      await api.Settings.set(SETTING_IDS.ACCOUNT_INPUT, next);
     },
-    [api],
+    [api, accountInput],
   );
 
   const toggleAutoSync = useCallback(
@@ -502,6 +830,7 @@ const useSyncState = (api: NuclearPluginAPI) => {
     lastSyncedIso,
     syncedPlaylists,
     updateInput,
+    commitInput,
     toggleAutoSync,
     triggerSync,
   };
@@ -530,7 +859,9 @@ const buttonStyle = (disabled: boolean): React.CSSProperties => ({
   color: 'var(--primary-foreground, #09090b)',
 });
 
-const SpotifySyncWidget: React.FC<{ api: NuclearPluginAPI }> = ({ api }) => {
+const SpotifySyncWidgetInner: React.FC<{ api: NuclearPluginAPI }> = ({
+  api,
+}) => {
   const {
     syncing,
     progressText,
@@ -572,6 +903,15 @@ const SpotifySyncWidget: React.FC<{ api: NuclearPluginAPI }> = ({ api }) => {
   );
 };
 
+const SpotifySyncWidget: React.FC<CustomWidgetProps<NuclearPluginAPI>> = ({
+  api,
+}) => {
+  if (!api) {
+    return null;
+  }
+  return <SpotifySyncWidgetInner api={api} />;
+};
+
 const SpotifySyncView: React.FC<{
   params: Record<string, string>;
   api: NuclearPluginAPI;
@@ -585,6 +925,7 @@ const SpotifySyncView: React.FC<{
     lastSyncedIso,
     syncedPlaylists,
     updateInput,
+    commitInput,
     toggleAutoSync,
     triggerSync,
   } = useSyncState(api);
@@ -623,7 +964,13 @@ const SpotifySyncView: React.FC<{
         <input
           type="text"
           value={accountInput}
-          onChange={(e) => void updateInput(e.target.value)}
+          onChange={(e) => updateInput(e.target.value)}
+          onBlur={(e) => void commitInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              void commitInput(e.currentTarget.value);
+            }
+          }}
           placeholder="https://open.spotify.com/user/... , username, or playlist URL"
           style={{
             width: '100%',
@@ -799,7 +1146,10 @@ const registerSettings = async (api: NuclearPluginAPI) => {
     },
   ]);
 
-  api.Settings.registerWidget(WIDGET_ID, () => <SpotifySyncWidget api={api} />);
+  api.Settings.registerWidget(
+    WIDGET_ID,
+    SpotifySyncWidget as CustomWidgetComponent,
+  );
 };
 
 const registerView = (api: NuclearPluginAPI) => {
@@ -817,20 +1167,10 @@ const registerView = (api: NuclearPluginAPI) => {
   }
 };
 
-const cleanupUi = (api: NuclearPluginAPI) => {
+const clearPendingTimer = () => {
   if (autoSyncTimer) {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = null;
-  }
-  try {
-    api.Views?.unregister(VIEW_ID);
-  } catch {
-    // Ignore if not registered
-  }
-  try {
-    api.Settings.unregisterWidget(WIDGET_ID);
-  } catch {
-    // Ignore if not registered
   }
 };
 
@@ -840,7 +1180,6 @@ const spotifyAccountSyncPlugin: NuclearPlugin = {
   },
 
   async onEnable(api: NuclearPluginAPI) {
-    await registerSettings(api);
     registerView(api);
 
     if (!autoSyncAttemptedThisSession) {
@@ -859,11 +1198,26 @@ const spotifyAccountSyncPlugin: NuclearPlugin = {
   },
 
   onDisable(api: NuclearPluginAPI) {
-    cleanupUi(api);
+    clearPendingTimer();
+    try {
+      api.Views?.unregister(VIEW_ID);
+    } catch {
+      // Ignore if not registered
+    }
   },
 
   onUnload(api: NuclearPluginAPI) {
-    cleanupUi(api);
+    clearPendingTimer();
+    try {
+      api.Views?.unregister(VIEW_ID);
+    } catch {
+      // Ignore if not registered
+    }
+    try {
+      api.Settings.unregisterWidget(WIDGET_ID);
+    } catch {
+      // Ignore if not registered
+    }
   },
 };
 
